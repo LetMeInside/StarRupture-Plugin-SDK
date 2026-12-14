@@ -32,11 +32,14 @@
 // each receiver from declarations in scope, member types, method return types,
 // casts, `auto` initialisers and range-for, and follows the chain.
 //
-// Limits (a source scan, not a compiler): macros are not expanded, an `auto`
-// from a function it cannot see is untyped, templates are not instantiated. An
-// untyped receiver is only caught by the `suspect` rule (name declared only on
-// game classes). The hex-arithmetic rule is a heuristic keyed on pointer-ish
-// statements. Per-site exceptions go in the allow-list with a reason.
+// Limits (a source scan, not a compiler): macros are not expanded and templates
+// are not instantiated. The scan follows source-declared local members,
+// comma-declared fields, using / typedef and namespace aliases, standard smart
+// pointers, and selected standard containers, iterators, factories and range
+// loops. Unsupported or conflicting types remain unresolved; the `suspect` rule
+// catches names declared only on game classes. Hex arithmetic remains a
+// pointer-context heuristic. Per-site exceptions go in the allow-list with a
+// reason.
 //
 // --mode: enforce fails on any finding; report prints and passes; auto (default)
 // enforces when the plugin's sources set PLUGIN_MAP_MIGRATED, else reports.
@@ -57,15 +60,27 @@ const SKIP_DIRS = new Set(['.git', 'build', 'obj', 'x64', 'node_modules', 'StarR
 const NOT_NAMES = new Set(['return', 'new', 'delete', 'if', 'else', 'for', 'while', 'switch', 'case', 'const', 'static', 'constexpr', 'auto', 'sizeof', 'alignof', 'offsetof', 'typedef', 'using', 'operator', 'throw', 'do', 'goto', 'break', 'continue', 'template', 'typename', 'class', 'struct', 'enum', 'union', 'namespace', 'public', 'private', 'protected', 'virtual', 'override', 'final', 'noexcept', 'this', 'true', 'false', 'nullptr', 'default', 'volatile', 'inline', 'mutable', 'extern', 'friend', 'explicit', 'else', 'and', 'or', 'not', 'co_return', 'co_await', 'decltype']);
 const QUAL = new Set(['const', 'static', 'constexpr', 'volatile', 'inline', 'mutable', 'struct', 'class', 'enum', 'typename', 'extern', 'thread_local', 'register']);
 // Pointer-like wrappers that name the type they hold.
-const UNWRAP = new Set(['TObjectPtr', 'TWeakObjectPtr', 'TSharedPtr', 'TUniquePtr', 'TSharedRef', 'TLazyObjectPtr', 'TStrongObjectPtr', 'TNonNullPtr']);
-const CONTAINERS = new Set(['TArray', 'TSet', 'TSparseArray', 'TMap']);
-const ELEMENT_CONTAINERS = new Set(['TArray', 'TSet', 'TSparseArray']);
+const SMART_POINTERS = new Set(['shared_ptr', 'unique_ptr']);
+const VALUE_WRAPPERS = new Set(['optional']);
+const UNWRAP = new Set(['TObjectPtr', 'TWeakObjectPtr', 'TSharedPtr', 'TUniquePtr', 'TSharedRef', 'TLazyObjectPtr', 'TStrongObjectPtr', 'TNonNullPtr', ...SMART_POINTERS]);
+const SEQUENCE_CONTAINERS = new Set(['TArray', 'TSet', 'TSparseArray', 'vector', 'deque', 'list', 'array', 'span', 'forward_list']);
+const MAP_CONTAINERS = new Set(['TMap', 'map', 'unordered_map', 'multimap', 'unordered_multimap']);
+const CONTAINERS = new Set([...SEQUENCE_CONTAINERS, ...MAP_CONTAINERS, 'unordered_set', 'set', 'multiset', 'unordered_multiset']);
+const ELEMENT_CONTAINERS = new Set(['TArray', 'TSet', 'TSparseArray', 'vector', 'deque', 'list', 'array', 'span', 'forward_list', 'unordered_set', 'set', 'multiset', 'unordered_multiset']);
+const PAIR_TYPES = new Set(['pair']);
+const BUILTIN_TYPES = new Set(['bool', 'char', 'char8_t', 'char16_t', 'char32_t', 'double', 'float', 'int', 'long', 'short', 'signed', 'unsigned', 'void', 'wchar_t', 'int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64', 'int8_t', 'int16_t', 'int32_t', 'int64_t', 'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t', 'size_t', 'ptrdiff_t']);
 const CASTS = new Set(['static_cast', 'reinterpret_cast', 'const_cast', 'dynamic_cast']);
 // `Name<T>(...)` that returns a T.
-const GENERIC_RETURNS = new Set(['Cast', 'CastChecked', 'FindObject', 'FindObjectFast', 'FindObjectImpl', 'GetDefaultObjImpl', 'GetObjectOfClass']);
-const WRAPPER_NAMES = new Set([...UNWRAP, ...CONTAINERS, 'TSubclassOf', 'PluginField', 'auto']);
+const GENERIC_RETURNS = new Set(['Cast', 'CastChecked', 'FindObject', 'FindObjectFast', 'FindObjectImpl', 'GetDefaultObjImpl', 'GetObjectOfClass', 'make_shared', 'make_unique', ...SMART_POINTERS]);
+const ITERATOR_ALGORITHMS = new Set(['find', 'find_if', 'find_if_not', 'lower_bound', 'upper_bound', 'min_element', 'max_element']);
+const ITERATOR_LAMBDA_ELEMENT_PARAMS = new Map([
+  ['find_if', [0]], ['find_if_not', [0]], ['lower_bound', [0]], ['upper_bound', [0]],
+  ['min_element', [0, 1]], ['max_element', [0, 1]],
+]);
+const WRAPPER_NAMES = new Set([...UNWRAP, ...VALUE_WRAPPERS, ...CONTAINERS, ...PAIR_TYPES, 'std_iterator', 'TSubclassOf', 'PluginField', 'auto']);
 const POINTERISH = new Set(['reinterpret_cast', 'uintptr_t', 'intptr_t', 'GetModuleHandleA', 'GetModuleHandleW', 'GetModuleHandle', 'DWORD64', 'SIZE_T']);
 const POINTER_TYPES = new Set(['uint8_t', 'uint8', 'char', 'byte', 'BYTE', 'void', 'uintptr_t', 'intptr_t']);
+const POINTER_SIZED_INTEGERS = new Set(['uintptr_t', 'intptr_t', 'std::uintptr_t', 'std::intptr_t', 'UINT_PTR', 'INT_PTR', 'ULONG_PTR', 'LONG_PTR', 'DWORD_PTR', 'SIZE_T', 'SSIZE_T', 'UPTRINT', 'PTRINT']);
 
 // ---- source text ---------------------------------------------------------
 
@@ -81,11 +96,25 @@ export function stripNonCode(src) {
     if (c === '\n') { out += c; i++; lineStart = true; continue; }
     if (lineStart && (c === ' ' || c === '\t' || c === '\r')) { out += c; i++; continue; }
     if (lineStart && c === '#') {
-      // A preprocessor line, with its backslash continuations.
-      while (i < n) {
-        if (src[i] === '\n') { if (src[i - 1] === '\\' || (src[i - 1] === '\r' && src[i - 2] === '\\')) { out += '\n'; i++; continue; } break; }
-        out += ' '; i++;
+      // Keep macro replacement text so checker rules can inspect declarations in it.
+      let end = i;
+      while (end < n) {
+        const newline = src.indexOf('\n', end);
+        if (newline < 0) { end = n; break; }
+        const continued = src[newline - 1] === '\\' || (src[newline - 1] === '\r' && src[newline - 2] === '\\');
+        end = newline + 1;
+        if (!continued) break;
       }
+      const directive = src.slice(i, end);
+      const define = /^[ \t]*#[ \t]*define[ \t]+[A-Za-z_]\w*(?:\([^\r\n)]*\))?[ \t]*/.exec(directive);
+      if (define) {
+        const replacement = ' '.repeat(define[0].length) + directive.slice(define[0].length);
+        out += stripNonCode(replacement);
+      } else {
+        out += directive.replace(/[^\n]/g, ' ');
+      }
+      i = end;
+      lineStart = i === 0 || src[i - 1] === '\n';
       continue;
     }
     lineStart = false;
@@ -213,18 +242,39 @@ function parseType(T, i, depth = 0) {
   let p = i;
   while (QUAL.has(T[p])) p++;
   if (!isIdent(T[p]) || (NOT_NAMES.has(T[p]) && T[p] !== 'auto')) return null;
-  let n = T[p++];
-  while (T[p] === '::' && isIdent(T[p + 1])) { n = T[p + 1]; p += 2; }
+  const names = [T[p++]];
+  while (T[p] === '::' && isIdent(T[p + 1])) { names.push(T[p + 1]); p += 2; }
+  let n = names[names.length - 1];
   let a = [];
-  if (T[p] === '<' && (CONTAINERS.has(n) || UNWRAP.has(n) || n === 'TSubclassOf' || n === 'PluginField') && depth < 6) {
-    const r = parseTypeArgs(T, p, depth);
-    if (!r) return null;
-    a = r.args;
-    p = r.next;
+  if (T[p] === '<' && (CONTAINERS.has(n) || UNWRAP.has(n) || VALUE_WRAPPERS.has(n) || PAIR_TYPES.has(n) || n === 'TSubclassOf' || n === 'PluginField') && depth < 6) {
+    if (n === 'array' || n === 'span') {
+      const element = parseType(T, p + 1, depth + 1);
+      if (!element) return null;
+      a = [element.type];
+      p = element.next;
+      if (T[p] === ',') {
+        p++;
+        while (p < T.length && T[p] !== '>') p++;
+      }
+      if (T[p] !== '>') return null;
+      p++;
+    } else {
+      const r = parseTypeArgs(T, p, depth);
+      if (!r) return null;
+      a = r.args;
+      p = r.next;
+    }
+  }
+  if (T[p] === '::' && ['iterator', 'const_iterator', 'reverse_iterator', 'const_reverse_iterator'].includes(T[p + 1])) {
+    if (MAP_CONTAINERS.has(n) && a.length >= 2) a = [{ n: 'pair', a: [a[0], a[1]], ind: false }];
+    else if (ELEMENT_CONTAINERS.has(n) && a.length) a = [a[0]];
+    else return null;
+    n = 'std_iterator';
+    p += 2;
   }
   let ind = false;
   while (T[p] === '*' || T[p] === '&' || T[p] === 'const' || T[p] === '&&') { if (T[p] !== 'const') ind = true; p++; }
-  return { type: { n, a, ind }, next: p };
+  return { type: { n, a, ind, ...(names.length > 1 ? { qualifiedName: names.join('::') } : {}) }, next: p };
 }
 
 // tokens[p] is `<`; returns the parsed arguments and the index after `>`.
@@ -249,13 +299,19 @@ function unwrap(t) {
   return t ?? null;
 }
 
+function valueType(t) {
+  if (!t) return null;
+  if (SMART_POINTERS.has(t.n) && t.a.length) return { ...t.a[0], ind: true, smart: true };
+  return unwrap(t);
+}
+
 const textTypeCache = new Map();
 function typeFromText(text) {
   if (textTypeCache.has(text)) return textTypeCache.get(text);
   const code = text.replace(/\b(class|struct|enum)\b/g, ' ');
   const { text: T } = tokenize(code);
   const r = parseType(T, 0);
-  const t = r ? unwrap(r.type) : null;
+  const t = r ? valueType(r.type) : null;
   textTypeCache.set(text, t);
   return t;
 }
@@ -270,16 +326,20 @@ class Context {
     this.memberCache = new Map();
     this.sizeChecked = new Set();
     this.liveSized = new Map(); // struct -> names of its SR_SIZE specs
-    this.localTypes = new Set(); // structs and classes the plugin declares itself
+    this.localTypes = new Map(); // explicitly declared plugin types and their known members
+    this.localTypesQualified = new Map(); // qualified source-declared types where their scope is known
     this.globals = new Map(); // name -> type | null (ambiguous)
     this.funcs = new Map();
+    this.aliases = new Map(); // file-scope aliases; conflicting declarations become unknown
     this.suspectNames = this.buildSuspects();
   }
 
   isEnginePkg(pkg) { return this.allow.enginePackages.has(pkg); }
   isGame(name) { const t = this.index.get(name); return !!t && !this.isEnginePkg(t.pkg); }
   isGameStruct(name) { const t = this.index.get(name); return !!t && t.kind === 'struct' && !this.isEnginePkg(t.pkg); }
-  known(t) { return !!t && (this.index.has(t.n) || WRAPPER_NAMES.has(t.n) || this.localTypes.has(t.n)); }
+  known(t) { return !!t && (this.index.has(t.n) || WRAPPER_NAMES.has(t.n) || this.localTypes.has(t.n) || (t.qualifiedName && this.localTypesQualified.has(t.qualifiedName))); }
+
+  localType(key) { return key?.includes('::') ? this.localTypesQualified.get(key) ?? null : this.localTypes.get(key) ?? null; }
 
   // The class that declares `member`, walking the bases.
   findMember(cls, member) {
@@ -338,33 +398,190 @@ function addGlobal(map, name, type) {
 
 // Scans one file. `collect` is the first pass: it fills ctx.globals and ctx.funcs
 // and reports nothing.
-function scanFile(ctx, file, code, collect) {
+function scanFile(ctx, file, code, collect, registerTypes = collect) {
   const { text: T, line: L } = tokenize(code);
   const close = matchClose(T);
+  const decltypeRanges = [];
+  for (let i = 0; i < T.length; i++) {
+    if (T[i] === 'decltype' && T[i + 1] === '(' && close[i + 1] >= 0) decltypeRanges.push([i + 2, close[i + 1]]);
+  }
   const findings = [];
   const seen = new Set();
   const report = (kind, idx, what, extra = {}) => {
     if (collect) return;
+    if ((kind === 'member' || kind === 'suspect') && decltypeRanges.some(([start, end]) => idx >= start && idx < end)) return;
     const key = kind + ':' + idx;
     if (seen.has(key)) return;
     seen.add(key);
     findings.push({ file, line: L[idx], kind, what, ...extra });
   };
 
-  const scopes = [{ kind: 'file', syms: new Map() }];
+  const scopes = [{ kind: 'file', syms: new Map(), aliases: new Map(), namespaceAliases: new Map(), typeName: null }];
   const parens = [];
+  const lambdaParameterTypes = new Map();
   let lastParen = null;
   let unresolved = 0;
+
+  const qualifiedLocalName = (name) => [
+    ...scopes.filter((scope) => scope.kind === 'namespace').flatMap((scope) => (scope.namespaceName ?? '').split('::').filter(Boolean)),
+    ...scopes.filter((scope) => scope.kind === 'class' && scope.typeName).map((scope) => scope.typeName),
+    name,
+  ].filter(Boolean).join('::');
 
   const lookup = (name) => {
     for (let k = parens.length - 1; k >= 0; k--) if (parens[k].has(name)) return parens[k].get(name);
     if (lastParen && lastParen.has(name)) return lastParen.get(name);
-    for (let k = scopes.length - 1; k >= 0; k--) if (scopes[k].syms.has(name)) return scopes[k].syms.get(name);
+    for (let k = scopes.length - 1; k >= 0; k--) {
+      if (scopes[k].syms.has(name)) return scopes[k].syms.get(name);
+      const owner = scopes[k].thisType && ctx.localType(scopes[k].thisType);
+      if (owner?.members.has(name)) return owner.members.get(name);
+    }
     if (ctx.globals.has(name)) return ctx.globals.get(name);
     return null;
   };
 
-  const elemOf = (t) => (t && ELEMENT_CONTAINERS.has(t.n) && t.a[0] ? unwrap(t.a[0]) : null);
+  function resolveType(t, seen = new Set(), owner = null) {
+    if (!t) return null;
+    if (t.localKey && ctx.localType(t.localKey)) return { ...t, localKey: t.localKey };
+    if (t.qualifiedName) {
+      const expanded = expandNamespaceAliases(t.qualifiedName);
+      if (expanded === null) return null;
+      if (expanded !== t.qualifiedName) t = { ...t, qualifiedName: expanded };
+    }
+    if (t.qualifiedName && !ctx.index.has(t.n) && !WRAPPER_NAMES.has(t.n) && !BUILTIN_TYPES.has(t.n)) {
+      const local = ctx.localTypesQualified.get(t.qualifiedName);
+      if (local) return { ...t, localKey: t.qualifiedName };
+      const parts = t.qualifiedName.split('::');
+      for (let split = parts.length - 1; split > 0; split--) {
+        const aliasName = parts.slice(0, split).at(-1);
+        let alias;
+        for (let k = scopes.length - 1; k >= 0; k--) {
+          if (scopes[k].aliases.has(aliasName)) { alias = scopes[k].aliases.get(aliasName); break; }
+        }
+        alias ??= ctx.aliases.get(aliasName);
+        if (!alias) continue;
+        const base = resolveType(alias, seen, owner);
+        const baseKey = base?.localKey ?? base?.qualifiedName ?? base?.n;
+        const nestedKey = baseKey ? `${baseKey}::${parts.slice(split).join('::')}` : null;
+        if (nestedKey && ctx.localTypesQualified.has(nestedKey)) return { ...t, localKey: nestedKey };
+      }
+      return null;
+    }
+    let alias = null;
+    let found = false;
+    for (let k = scopes.length - 1; k >= 0; k--) {
+      if (scopes[k].aliases.has(t.n)) { alias = scopes[k].aliases.get(t.n); found = true; break; }
+    }
+    if (!found && ctx.aliases.has(t.n)) { alias = ctx.aliases.get(t.n); found = true; }
+    if (found) {
+      if (!alias || seen.has(t.n)) return null;
+      const nextSeen = new Set(seen);
+      nextSeen.add(t.n);
+      return resolveType({ ...alias, ind: alias.ind || t.ind }, nextSeen, owner);
+    }
+    const args = t.a.map((arg) => resolveType(arg, seen, owner));
+    if (args.some((arg) => !arg)) return null;
+    const contextualName = owner ? `${owner}::${t.n}` : qualifiedLocalName(t.n);
+    const contextual = ctx.localTypesQualified.get(contextualName);
+    if (contextual) return { ...t, a: args, localKey: contextualName };
+    const local = ctx.localTypes.get(t.n);
+    return { ...t, a: args, ...(local ? { localKey: t.n } : {}) };
+  }
+
+  function enclosingMethodOwner(i) {
+    for (let p = i - 1; p >= 0; p--) {
+      if (T[p] !== '(' || close[p] < i || !isIdent(T[p - 1])) continue;
+      if (T[p - 2] !== '::' || !isIdent(T[p - 3])) continue;
+      const owner = [T[p - 3]];
+      let k = p - 4;
+      while (T[k] === '::' && isIdent(T[k - 1])) { owner.unshift(T[k - 1]); k -= 2; }
+      const namespaces = scopes.filter((scope) => scope.kind === 'namespace').flatMap((scope) => (scope.namespaceName ?? '').split('::').filter(Boolean));
+      return [...namespaces, ...owner].join('::');
+    }
+    return null;
+  }
+
+  const elemOf = (t) => {
+    if (!t) return null;
+    if (MAP_CONTAINERS.has(t.n) && t.a.length >= 2) return { n: 'pair', a: [t.a[0], t.a[1]], ind: false };
+    if (ELEMENT_CONTAINERS.has(t.n) && t.a[0]) return unwrap(t.a[0]);
+    return null;
+  };
+
+  function bindIteratorAlgorithmLambda(open, end, element) {
+    const elementParams = ITERATOR_LAMBDA_ELEMENT_PARAMS.get(T[open - 1]);
+    if (!elementParams) return;
+    let comma = -1;
+    for (let p = open + 1; p < end; p++) {
+      if (['(', '[', '{'].includes(T[p]) && close[p] > p) { p = close[p]; continue; }
+      if (T[p] === ',') { comma = p; break; }
+    }
+    if (comma < 0) return;
+    for (let p = comma + 1; p < end; p++) {
+      if (T[p] !== '[' || close[p] < 0) continue;
+      const paramsOpen = close[p] + 1;
+      if (T[paramsOpen] !== '(' || close[paramsOpen] < 0) continue;
+      let parameterIndex = 0;
+      for (let k = paramsOpen + 1; k < close[paramsOpen]; k++) {
+        if (['(', '[', '{'].includes(T[k]) && close[k] > k) { k = close[k]; continue; }
+        if (T[k] === ',') { parameterIndex++; continue; }
+        if (T[k] !== 'auto') continue;
+        let name = k + 1;
+        while (['*', '&', '&&', 'const'].includes(T[name])) name++;
+        if (elementParams.includes(parameterIndex) && isName(T[name])) lambdaParameterTypes.set(k, element);
+      }
+      return;
+    }
+  }
+
+  function storeAlias(name, type) {
+    const scope = scopes[scopes.length - 1];
+    if (scope.aliases.has(name) && !sameType(scope.aliases.get(name), type)) scope.aliases.set(name, null);
+    else scope.aliases.set(name, type);
+    if (scope.kind === 'file' || scope.kind === 'namespace') addGlobal(ctx.aliases, name, type);
+  }
+
+  function expandNamespaceAliases(name) {
+    const parts = name.split('::');
+    for (let k = scopes.length - 1; k >= 0; k--) {
+      const aliases = scopes[k].namespaceAliases;
+      if (!aliases?.has(parts[0])) continue;
+      const target = aliases.get(parts[0]);
+      return target ? `${target}${parts.length > 1 ? `::${parts.slice(1).join('::')}` : ''}` : null;
+    }
+    return name;
+  }
+
+  function parseNamespaceAlias(i) {
+    if (!isName(T[i + 1]) || T[i + 2] !== '=') return false;
+    const parts = [];
+    for (let p = i + 3; p < T.length; p++) {
+      if (isIdent(T[p])) { parts.push(T[p]); continue; }
+      if (T[p] === '::' && parts.length) continue;
+      if (T[p] === ';' && parts.length) {
+        const scope = scopes[scopes.length - 1];
+        const target = parts.join('::');
+        if (scope.namespaceAliases.has(T[i + 1]) && scope.namespaceAliases.get(T[i + 1]) !== target) {
+          scope.namespaceAliases.set(T[i + 1], null);
+        } else scope.namespaceAliases.set(T[i + 1], target);
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  function parseAlias(i) {
+    if (T[i] === 'using' && isName(T[i + 1]) && T[i + 2] === '=') {
+      const type = parseType(T, i + 3);
+      if (type && T[type.next] === ';') { storeAlias(T[i + 1], resolveType(type.type)); return true; }
+    }
+    if (T[i] === 'typedef') {
+      const type = parseType(T, i + 1);
+      if (type && isName(T[type.next]) && T[type.next + 1] === ';') { storeAlias(T[type.next], resolveType(type.type)); return true; }
+    }
+    return false;
+  }
 
   // Parses a primary and its postfix operators from T[i]. Returns { type, end }.
   function evalChain(i) {
@@ -397,17 +614,59 @@ function scanFile(ctx, file, code, collect) {
       else unresolved++;
       return null;
     }
+    if (recv.smart) {
+      const pointed = { ...recv, smart: false };
+      if (call && (name === 'get' || name === 'operator->')) return pointed;
+      return member(pointed, name, call, idx);
+    }
+    if (VALUE_WRAPPERS.has(recv.n)) {
+      const value = recv.a[0] ?? null;
+      if (call && ['value', 'operator*', 'operator->'].includes(name)) return value;
+      return value ? member(value, name, call, idx) : null;
+    }
+    if (recv.n === 'std_iterator') {
+      const element = recv.a[0];
+      if (call && (name === 'operator*' || name === 'operator->')) return element;
+      if (element?.n === 'pair' && (name === 'first' || name === 'second')) return element.a[name === 'first' ? 0 : 1] ?? null;
+      return element ? member(element, name, call, idx) : null;
+    }
+    if (recv.n === 'pair' && (name === 'first' || name === 'second')) return recv.a[name === 'first' ? 0 : 1] ?? null;
     if (CONTAINERS.has(recv.n)) {
       if (name === 'Data' || name === 'GetData') return recv;
+      const element = elemOf(recv);
+      if (call && element && ['begin', 'cbegin', 'end', 'cend', 'rbegin', 'rend', 'crbegin', 'crend'].includes(name)) {
+        return { n: 'std_iterator', a: [element], ind: true };
+      }
+      if (call && MAP_CONTAINERS.has(recv.n) && ['find', 'lower_bound', 'upper_bound'].includes(name)) {
+        return { n: 'std_iterator', a: [element], ind: true };
+      }
+      if (call && MAP_CONTAINERS.has(recv.n) && ['at', 'operator[]'].includes(name)) return recv.a[1] ?? null;
       return null;
     }
     if (recv.n === 'PluginField') return call && name === 'In' ? unwrap(recv.a[0]) : null;
-    if (!ctx.index.has(recv.n)) return null; // a plugin's own type
+    if (!ctx.index.has(recv.n)) {
+      const local = ctx.localType(recv.localKey ?? recv.n);
+      if (local) {
+        if (local.ambiguous) {
+          if (!call && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
+          else unresolved++;
+          return null;
+        }
+        if (call && local.methods.has(name)) return local.methods.get(name);
+        if (!call && local.members.has(name)) return local.members.get(name);
+        if (!call && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
+        else unresolved++;
+        return null;
+      }
+      if (!call && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
+      else unresolved++;
+      return null;
+    }
     if (call) return ctx.methodReturn(recv.n, name);
     const m = ctx.findMember(recv.n, name);
     if (!m) return null;
     if (m.game) report('member', idx, `${recv.n}::${name}`, { cls: recv.n, owner: m.owner, pkg: ctx.index.get(m.owner).pkg, member: name });
-    return typeFromText(m.text);
+    return resolveType(typeFromText(m.text));
   }
 
   function evalPrimary(i) {
@@ -418,15 +677,19 @@ function scanFile(ctx, file, code, collect) {
       if (c < 0) return { type: null, end: i + 1 };
       // C-style cast: (Known*)operand
       const ty = parseType(T, i + 1);
-      if (ty && ty.next === c && ctx.known(ty.type) && ty.type.n !== 'auto' && (isName(T[c + 1]) || T[c + 1] === '(' || T[c + 1] === '*' || T[c + 1] === '&')) {
+      const castType = ty ? resolveType(ty.type) : null;
+      if (ty && ty.next === c && ctx.known(castType) && castType.n !== 'auto' && (isName(T[c + 1]) || T[c + 1] === '(' || T[c + 1] === '*' || T[c + 1] === '&')) {
         const op = evalChain(c + 1);
-        return { type: unwrap(ty.type), end: op.end };
+        return { type: valueType(castType), end: op.end };
       }
       const inner = evalChain(i + 1);
       return { type: inner.end === c ? inner.type : null, end: c + 1 };
     }
     if (!isIdent(t) || (NOT_NAMES.has(t) && t !== 'this')) return { type: null, end: i + 1 };
-    if (t === 'this') return { type: null, end: i + 1 };
+    if (t === 'this') {
+      const owner = [...scopes].reverse().find((scope) => scope.thisType)?.thisType;
+      return { type: owner ? { n: owner, a: [], ind: true } : null, end: i + 1 };
+    }
     // Qualified name: A::B::C
     const segs = [t];
     let p = i + 1;
@@ -437,20 +700,38 @@ function scanFile(ctx, file, code, collect) {
     if (T[p] === '<' && (CASTS.has(last) || GENERIC_RETURNS.has(last))) {
       const r = parseTypeArgs(T, p, 0);
       if (r && T[r.next] === '(' && close[r.next] >= 0) {
-        return { type: unwrap(r.args[0]), end: close[r.next] + 1 };
+        const argumentType = resolveType(r.args[0]);
+        const type = (last === 'make_shared' || last === 'make_unique' || SMART_POINTERS.has(last)) && argumentType
+          ? { ...unwrap(argumentType), ind: true, smart: true }
+          : valueType(argumentType);
+        return { type, end: close[r.next] + 1 };
       }
     }
     if (T[p] === '(' && close[p] >= 0) {
       const end = close[p] + 1;
+      if (ITERATOR_ALGORITHMS.has(last)) {
+        const range = evalChain(p + 1);
+        const element = elemOf(range.type) ?? (range.type?.n === 'std_iterator' ? range.type.a[0] : null);
+        if (element) {
+          bindIteratorAlgorithmLambda(p, close[p], element);
+          return { type: { n: 'std_iterator', a: [element], ind: true }, end };
+        }
+      }
       if (segs.length >= 2) {
         const cls = segs[segs.length - 2];
         if (ctx.index.has(cls)) {
           if (last === 'GetDefaultObj') return { type: { n: cls, a: [], ind: true }, end };
           return { type: ctx.methodReturn(cls, last), end };
         }
-        return { type: null, end };
+        const local = ctx.localType(segs.slice(0, -1).join('::')) ?? ctx.localType(cls);
+        if (local) return { type: local.methods.get(last) ?? local.members.get(last) ?? null, end };
+        return { type: namespaceFunction(segs), end };
       }
-      return { type: ctx.funcs.get(last) ?? null, end };
+      return { type: namespaceFunction(segs), end };
+    }
+    if (segs.length >= 2) {
+      const local = ctx.localType(segs.slice(0, -1).join('::')) ?? ctx.localType(segs[segs.length - 2]);
+      if (local) return { type: local.members.get(last) ?? null, end: p };
     }
     // A plain name, or a namespace-qualified variable (Ns::Var) found by its last name.
     if (segs.length === 1 || !ctx.index.has(segs[segs.length - 2])) return { type: lookup(last), end: p };
@@ -462,11 +743,45 @@ function scanFile(ctx, file, code, collect) {
     return k === 'block';
   };
 
+  function namespaceFunction(nameParts) {
+    const namespaces = scopes.filter((scope) => scope.kind === 'namespace').map((scope) => scope.namespaceName).filter(Boolean);
+    const candidates = [];
+    if (namespaces.length) candidates.push([...namespaces, ...nameParts].join('::'));
+    candidates.push(nameParts.join('::'));
+    if (nameParts.length === 1) candidates.push(nameParts[0]);
+    for (const candidate of candidates) if (ctx.funcs.has(candidate)) return ctx.funcs.get(candidate);
+    return null;
+  }
+
   function declare(name, type) {
     const sc = scopes[scopes.length - 1];
     if (parens.length) { parens[parens.length - 1].set(name, type); return; }
+    if (sc.kind === 'class' && sc.typeName) {
+      const local = ctx.localType(sc.classKey ?? sc.typeName);
+      if (local && !local.ambiguous) local.members.set(name, type);
+      return;
+    }
     sc.syms.set(name, type);
     if (sc.kind !== 'block') addGlobal(ctx.globals, name, type);
+  }
+
+  function declareAdditionalMembers(start, type) {
+    const scope = scopes[scopes.length - 1];
+    if (scope.kind !== 'class' || !scope.typeName || parens.length) return;
+    let p = start;
+    for (; p < T.length && T[p] !== ';' && T[p] !== '{' && T[p] !== '}'; p++) {
+      if (['(', '[', '{'].includes(T[p]) && close[p] > p) { p = close[p]; continue; }
+      if (T[p] !== ',') continue;
+      let n = p + 1;
+      let indirect = false;
+      while (['*', '&', '&&', 'const'].includes(T[n])) {
+        if (T[n] !== 'const') indirect = true;
+        n++;
+      }
+      if (!isName(T[n]) || !['=', '[', ',', ';'].includes(T[n + 1])) continue;
+      declare(T[n], { ...type, ind: type?.ind || indirect });
+      p = n + 1;
+    }
   }
 
   // `SR_FIELD(T, Class, Member, flags)`, or a plugin's macro over `(Class, Member)`: a
@@ -489,11 +804,12 @@ function scanFile(ctx, file, code, collect) {
   function tryDeclaration(i) {
     const r = parseType(T, i);
     if (!r) return false;
-    const ty = r.type;
-    const isAuto = ty.n === 'auto';
+    const rawType = r.type;
+    const isAuto = rawType.n === 'auto';
+    const ty = resolveType(rawType, new Set(), enclosingMethodOwner(i));
     // A PascalCase type that is not a game type (the plugin's own or the Plugin SDK's) is
-    // declared as opaque, so a member read through it is never taken for a game member.
-    const opaque = !isAuto && !ctx.known(ty);
+    // recorded as unresolved. Only a source declaration proves that a type is plugin-owned.
+    const opaque = !!ty && !isAuto && !ctx.known(ty) && !BUILTIN_TYPES.has(ty.n);
     if (opaque && !/^[A-Z]/.test(ty.n)) return false;
     const name = T[r.next];
     if (!isName(name)) return false;
@@ -506,16 +822,31 @@ function scanFile(ctx, file, code, collect) {
     } else if (isAuto) {
       if (follow === '=') type = fieldMacroType(r.next + 2) ?? evalChain(r.next + 2).type;
       else if (follow === ':') type = elemOf(evalChain(r.next + 2).type);
+      else if ((follow === ')' || follow === ',') && lambdaParameterTypes.has(i)) type = lambdaParameterTypes.get(i);
       else return false;
+    } else if (!ty) {
+      type = null;
     } else {
-      type = unwrap(ty);
+      type = valueType(ty);
       if (!ty.ind && !CONTAINERS.has(ty.n) && !UNWRAP.has(ty.n) && ctx.isGameStruct(ty.n)) {
         report('byvalue', i, `${ty.n} ${name}`, { struct: ty.n });
       }
     }
     // A function declaration or definition: remember its return type.
-    if (follow === '(' && !functionScope() && !parens.length && !isAuto) addGlobal(ctx.funcs, name, unwrap(ty));
-    else declare(name, type);
+    if (follow === '(' && !functionScope() && !parens.length && !isAuto && ty) {
+      const classScope = [...scopes].reverse().find((scope) => scope.kind === 'class' && scope.typeName);
+      if (classScope) {
+        const local = ctx.localType(classScope.classKey ?? classScope.typeName);
+        if (local && !local.ambiguous) local.methods.set(name, valueType(ty));
+      }
+      else {
+        const namespaces = scopes.filter((scope) => scope.kind === 'namespace').map((scope) => scope.namespaceName).filter(Boolean);
+        addGlobal(ctx.funcs, [...namespaces, name].join('::'), valueType(ty));
+      }
+    } else {
+      declare(name, type);
+      if (follow === ',' || follow === '=') declareAdditionalMembers(r.next + 1, type);
+    }
     return true;
   }
 
@@ -588,12 +919,32 @@ function scanFile(ctx, file, code, collect) {
     const r = parseType(T, i);
     if (!r || !CONTAINERS.has(r.type.n)) return;
     const walk = (t) => {
+      const pointerWrapper = UNWRAP.has(t.n) || t.n === 'TSubclassOf';
       for (const a of t.a) {
-        if (!a.ind && ctx.isGameStruct(a.n) && !steppedLive(i, r, a.n)) report('stride', i, `${t.n}<${a.n}>`, { struct: a.n });
+        const liveTArrayStep = t === r.type && r.type.n === 'TArray' && !a.ind &&
+          ctx.isGameStruct(a.n) && steppedLive(i, r, a.n);
+        if (!pointerWrapper && !a.ind && ctx.isGameStruct(a.n) && !liveTArrayStep) {
+          report('stride', i, `${t.n}<${a.n}>`, { struct: a.n });
+        }
         walk(a);
       }
     };
     walk(r.type);
+  }
+
+  function decltypeType(i) {
+    if (T[i] !== 'decltype' || T[i + 1] !== '(' || close[i + 1] < 0) return null;
+    const start = i + 2;
+    const end = close[i + 1];
+    let p = start;
+    if (T[p] === 'SDK' && T[p + 1] === '::') p += 2;
+    const cls = T[p];
+    if (ctx.index.has(cls) && T[p + 1] === '::' && isIdent(T[p + 2]) && p + 3 === end) {
+      const field = ctx.findMember(cls, T[p + 2]);
+      if (field) return typeFromText(field.text);
+    }
+    const expression = evalChain(start);
+    return expression.end === end ? expression.type : null;
   }
 
   function checkSizeOf(i) {
@@ -605,9 +956,11 @@ function scanFile(ctx, file, code, collect) {
       if (r && ctx.isGame(r.type.n)) report('sizeof', i, `offsetof(${r.type.n}, ${T[r.next + 1] ?? ''})`, { struct: r.type.n });
       return;
     }
-    const r = parseType(T, i + 2);
+    const queryType = T[i + 2] === 'decltype' && close[i + 3] === c - 1 ? decltypeType(i + 2) : null;
+    const r = queryType ? null : parseType(T, i + 2);
     let name = null;
-    if (r && r.next === c && ctx.index.has(r.type.n)) name = r.type.n;
+    if (queryType && ctx.index.has(queryType.n)) name = queryType.n;
+    else if (r && r.next === c && ctx.index.has(r.type.n)) name = r.type.n;
     else {
       const e = evalChain(i + 2);
       if (e.end === c && e.type && ctx.index.has(e.type.n)) name = e.type.n;
@@ -625,12 +978,14 @@ function scanFile(ctx, file, code, collect) {
     const stmtEnd = (() => { let k = i; while (k < T.length && !['{', '}', ';'].includes(T[k])) k++; return k; })();
     // named offset constant: constexpr ... kFooOffset = 56;
     if (prev === '=' && /^(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*$/.test(num) && /(?:^|[a-z_])(?:Off|Offset|OFFSET|Rva|RVA|Addr|Address)$/.test(T[i - 2] ?? '') && T.slice(stmtStart, i).some((x) => x === 'constexpr' || x === 'const')) {
+      if (value === 0 || (!hex && Number(num.replace(/[uUlL]+$/, '')) === 0)) return;
       report('offset', i, `${T[i - 2]} = ${num}`);
       return;
     }
     if (!hex) return;
-    // hard address: a cast of a large literal
-    if (value >= 0x10000 && prev === '(' && (T[i - 2] === '>' || T[i - 2] === ')' || POINTER_TYPES.has(T[i - 3]))) {
+    if (value === 0) return;
+    // hard address: a cast of a large literal to a pointer or pointer-sized integer
+    if (value >= 0x10000 && (prev === '(' || prev === ')') && isPointerAddressCast(i)) {
       report('offset', i, `address ${num}`);
       return;
     }
@@ -640,6 +995,35 @@ function scanFile(ctx, file, code, collect) {
       const pointerish = toks.some((x, k) => POINTERISH.has(x) || (POINTER_TYPES.has(x) && toks[k + 1] === '*') || (x === '*' && toks[k + 1] === '(' && (k === 0 || !isName(toks[k - 1]) && toks[k - 1] !== ')' && toks[k - 1] !== ']')));
       if (pointerish) report('offset', i, T.slice(Math.max(stmtStart, i - 7), Math.min(stmtEnd, i + 2)).join(' '));
     }
+  }
+
+  function isPointerAddressCast(i) {
+    if (T[i - 1] !== '(' && T[i - 1] !== ')') return false;
+    // Named C++ casts: reinterpret_cast<T*>(value), static_cast<std::uintptr_t>(value), etc.
+    if (T[i - 2] === '>') {
+      for (let k = i - 3; k >= 1; k--) {
+        if (T[k] !== '<' || !CASTS.has(T[k - 1])) continue;
+        const target = parseType(T, k + 1);
+        if (!target || target.next !== i - 2) return false;
+        return target.type.ind || POINTER_SIZED_INTEGERS.has(target.type.n);
+      }
+      return false;
+    }
+    // C-style cast: (Type*)value or (std::uintptr_t)value.
+    if (T[i - 1] === ')') {
+      const open = close[i - 1];
+      if (open < 0) return false;
+      const target = parseType(T, open + 1);
+      return !!target && target.next === i - 1 && (target.type.ind || POINTER_SIZED_INTEGERS.has(target.type.n));
+    }
+    // Functional cast: Type*(value) / uintptr_t(value).
+    for (let k = i - 2; k >= 0; k--) {
+      if (!isIdent(T[k])) continue;
+      const target = parseType(T, k);
+      if (target && target.next === i - 1) return target.type.ind || POINTER_SIZED_INTEGERS.has(target.type.n);
+      break;
+    }
+    return false;
   }
 
   const prevIsValueEnd = (i) => {
@@ -656,15 +1040,46 @@ function scanFile(ctx, file, code, collect) {
       while (prev >= 0 && ['const', 'noexcept', 'override', 'final', 'mutable'].includes(T[prev])) prev--;
       let kind = 'block';
       let syms = new Map();
+      let head = [];
       if (T[prev] === ')' && lastParen) syms = lastParen;
       else if (T[prev] !== ')') {
         let k = i - 1;
         while (k > 0 && !['{', '}', ';'].includes(T[k])) k--;
-        const head = T.slice(k, i);
+        head = T.slice(k, i);
         if (head.includes('namespace')) kind = 'namespace';
         else if (head.some((x, j) => (x === 'class' || x === 'struct' || x === 'union') && head[j - 1] !== 'enum')) kind = 'class';
       }
-      scopes.push({ kind, syms });
+      let typeName = null;
+      if (kind === 'class') {
+        const typeIndex = head.findIndex((x, j) => ['class', 'struct', 'union'].includes(x) && head[j - 1] !== 'enum');
+        typeName = typeIndex >= 0 ? head[typeIndex + 1] ?? null : null;
+      }
+      let thisType = kind === 'class' ? typeName : null;
+      if (!thisType && T[prev] === ')' && lastParen) {
+        const parametersOpen = close[prev];
+        const methodName = parametersOpen - 1;
+        const ownerName = T[methodName - 1] === '::' ? T[methodName - 2] : null;
+        const ownerParts = [];
+        if (ownerName) {
+          for (let k = methodName - 2; k >= 0 && isIdent(T[k]); k -= 2) {
+            ownerParts.unshift(T[k]);
+            if (T[k - 1] !== '::') break;
+          }
+        }
+        const namespaces = scopes.filter((scope) => scope.kind === 'namespace').flatMap((scope) =>
+          (scope.namespaceName ?? '').split('::').filter(Boolean));
+        const qualifiedOwner = ownerParts[0] && namespaces.join('::')
+          ? `${namespaces.join('::')}::${ownerParts.join('::')}` : ownerParts.join('::');
+        if (qualifiedOwner && ctx.localTypesQualified.has(qualifiedOwner)) thisType = qualifiedOwner;
+        else if (ctx.localTypes.has(ownerName) && !ctx.localTypes.get(ownerName).ambiguous) thisType = ownerName;
+      }
+      let namespaceName = null;
+      if (kind === 'namespace') {
+        const ns = head.indexOf('namespace');
+        namespaceName = head.slice(ns + 1).join('');
+      }
+      const classKey = kind === 'class' ? qualifiedLocalName(typeName) : null;
+      scopes.push({ kind, syms, aliases: new Map(), namespaceAliases: new Map(), typeName, thisType, namespaceName, classKey });
       lastParen = null;
     } else if (t === '}') { if (scopes.length > 1) scopes.pop(); }
     else if (t === ';') lastParen = null;
@@ -684,7 +1099,29 @@ function scanFile(ctx, file, code, collect) {
       if (isIdent(T[p])) ctx.sizeChecked.add(T[p]);
     }
 
-    if ((t === 'struct' || t === 'class') && isName(T[i + 1]) && (T[i + 2] === '{' || T[i + 2] === ':' || T[i + 2] === 'final')) ctx.localTypes.add(T[i + 1]);
+    if (t === 'namespace') parseNamespaceAlias(i);
+    if (t === 'using' || t === 'typedef') parseAlias(i);
+
+    if (registerTypes && (t === 'struct' || t === 'class') && isName(T[i + 1]) && (T[i + 2] === '{' || T[i + 2] === ':' || T[i + 2] === 'final')) {
+      const name = T[i + 1];
+      const qualifiedName = qualifiedLocalName(name);
+      let qualified = ctx.localTypesQualified.get(qualifiedName);
+      if (!qualified) {
+        qualified = { members: new Map(), methods: new Map(), definitions: 0, ambiguous: false };
+        ctx.localTypesQualified.set(qualifiedName, qualified);
+      }
+      else {
+        qualified.ambiguous = true;
+        qualified.members.clear();
+        qualified.methods.clear();
+      }
+      qualified.definitions++;
+      if (!ctx.localTypes.has(name)) ctx.localTypes.set(name, qualified);
+      else if (ctx.localTypes.get(name) !== qualified) {
+        const unqualified = ctx.localTypes.get(name);
+        if (!unqualified.ambiguous) ctx.localTypes.set(name, { members: new Map(), methods: new Map(), definitions: 2, ambiguous: true });
+      }
+    }
     if (t === 'reinterpret_cast' && T[i + 1] === '<') {
       const r = parseTypeArgs(T, i + 1, 0);
       if (r && ctx.localTypes.has(r.args[0].n)) report('overlay', i, `reinterpret_cast<${r.args[0].n}*>`, { struct: r.args[0].n });
@@ -698,7 +1135,8 @@ function scanFile(ctx, file, code, collect) {
 
     if (isIdent(t)) {
       if (CONTAINERS.has(t) && T[i + 1] === '<') checkContainer(i);
-      const declared = (ctx.index.has(t) || WRAPPER_NAMES.has(t) || QUAL.has(t) || t === 'SDK' || t === 'auto' || /^[A-Z]/.test(t)) && tryDeclaration(i);
+      const isAlias = ctx.aliases.has(t) || scopes.some((scope) => scope.aliases.has(t));
+      const declared = (ctx.index.has(t) || WRAPPER_NAMES.has(t) || ctx.localTypes.has(t) || isAlias || BUILTIN_TYPES.has(t) || QUAL.has(t) || t === 'SDK' || t === 'std' || t === 'auto' || /^[A-Z]/.test(t)) && tryDeclaration(i);
       void declared;
     }
     if (t === '(' && prevIsValueEnd(i)) continue;
@@ -765,6 +1203,9 @@ export function check({ plugin, sdkDir, sources, allowFile, mode = 'auto', index
   const rel = (f) => relative(pathRoot(f, sources), f).split(sep).join('/');
   const migrated = codes.some((c) => declaresMigrated(c.code));
   for (const c of codes) scanFile(ctx, rel(c.file), c.code, true);
+  // Resolve declarations whose aliases or nested local types appeared in later files.
+  // The type registry is complete now, so refresh signatures without re-registering classes.
+  for (const c of codes) scanFile(ctx, rel(c.file), c.code, true, false);
   // SR_SIZE_CHECK lists are plugin-wide; they are complete after the first pass.
   const all = [];
   let unresolved = 0;
