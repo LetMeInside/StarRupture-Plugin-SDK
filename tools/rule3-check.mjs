@@ -80,7 +80,15 @@ const ITERATOR_LAMBDA_ELEMENT_PARAMS = new Map([
 const WRAPPER_NAMES = new Set([...UNWRAP, ...VALUE_WRAPPERS, ...CONTAINERS, ...PAIR_TYPES, 'std_iterator', 'TSubclassOf', 'PluginField', 'auto']);
 const POINTERISH = new Set(['reinterpret_cast', 'uintptr_t', 'intptr_t', 'GetModuleHandleA', 'GetModuleHandleW', 'GetModuleHandle', 'DWORD64', 'SIZE_T']);
 const POINTER_TYPES = new Set(['uint8_t', 'uint8', 'char', 'byte', 'BYTE', 'void', 'uintptr_t', 'intptr_t']);
-const POINTER_SIZED_INTEGERS = new Set(['uintptr_t', 'intptr_t', 'std::uintptr_t', 'std::intptr_t', 'UINT_PTR', 'INT_PTR', 'ULONG_PTR', 'LONG_PTR', 'DWORD_PTR', 'SIZE_T', 'SSIZE_T', 'UPTRINT', 'PTRINT']);
+const POINTER_SIZED_INTEGERS = new Set(['uintptr_t', 'intptr_t', 'std::uintptr_t', 'std::intptr_t', 'size_t', 'std::size_t', 'ptrdiff_t', 'std::ptrdiff_t', 'UINT_PTR', 'INT_PTR', 'ULONG_PTR', 'LONG_PTR', 'DWORD_PTR', 'SIZE_T', 'SSIZE_T', 'UPTRINT', 'PTRINT']);
+const INTEGER_BITS = new Map([
+  ['bool', 1], ['char', 8], ['int8', 8], ['uint8', 8], ['int8_t', 8], ['uint8_t', 8], ['BYTE', 8],
+  ['short', 16], ['int16', 16], ['uint16', 16], ['int16_t', 16], ['uint16_t', 16], ['WORD', 16],
+  ['int', 32], ['signed', 32], ['unsigned', 32], ['long', 32], ['unsigned long', 32], ['signed long', 32], ['short int', 16], ['unsigned short', 16],
+  ['int32', 32], ['uint32', 32], ['int32_t', 32], ['uint32_t', 32], ['DWORD', 32], ['LONG', 32], ['ULONG', 32],
+  ['long long', 64], ['signed long long', 64], ['unsigned long long', 64], ['__int64', 64], ['unsigned __int64', 64],
+  ['int64', 64], ['uint64', 64], ['int64_t', 64], ['uint64_t', 64], ['DWORD64', 64], ['LONG64', 64], ['ULONG64', 64],
+]);
 
 // ---- source text ---------------------------------------------------------
 
@@ -434,11 +442,19 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
     for (let k = scopes.length - 1; k >= 0; k--) {
       if (scopes[k].syms.has(name)) return scopes[k].syms.get(name);
       const owner = scopes[k].thisType && ctx.localType(scopes[k].thisType);
-      if (owner?.members.has(name)) return owner.members.get(name);
+      const inherited = localMember(owner, name, new Set());
+      if (inherited) return inherited;
     }
     if (ctx.globals.has(name)) return ctx.globals.get(name);
     return null;
   };
+
+  function localMember(local, name, seen) {
+    if (!local || seen.has(local)) return null;
+    seen.add(local);
+    if (local.members.has(name)) return local.members.get(name);
+    return localMember(ctx.localType(local.base), name, seen);
+  }
 
   function resolveType(t, seen = new Set(), owner = null) {
     if (!t) return null;
@@ -475,6 +491,9 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
     if (!found && ctx.aliases.has(t.n)) { alias = ctx.aliases.get(t.n); found = true; }
     if (found) {
       if (!alias || seen.has(t.n)) return null;
+      if (alias.qualifiedName?.split('::').at(-1) === alias.n && ctx.index.has(alias.n)) {
+        return { ...alias, ind: alias.ind || t.ind };
+      }
       const nextSeen = new Set(seen);
       nextSeen.add(t.n);
       return resolveType({ ...alias, ind: alias.ind || t.ind }, nextSeen, owner);
@@ -489,7 +508,9 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
   }
 
   function enclosingMethodOwner(i) {
-    for (let p = i - 1; p >= 0; p--) {
+    let boundary = i - 1;
+    while (boundary >= 0 && ![';', '{', '}'].includes(T[boundary])) boundary--;
+    for (let p = i - 1; p > boundary; p--) {
       if (T[p] !== '(' || close[p] < i || !isIdent(T[p - 1])) continue;
       if (T[p - 2] !== '::' || !isIdent(T[p - 3])) continue;
       const owner = [T[p - 3]];
@@ -652,8 +673,11 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
           else unresolved++;
           return null;
         }
-        if (call && local.methods.has(name)) return local.methods.get(name);
-        if (!call && local.members.has(name)) return local.members.get(name);
+        if (call && local.methods.has(name)) return local.methods.get(name) ?? ctx.fallbackMethods.get(name);
+        if (!call) {
+          const inherited = localMember(local, name, new Set());
+          if (inherited) return inherited;
+        }
         if (!call && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
         else unresolved++;
         return null;
@@ -662,7 +686,7 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
       else unresolved++;
       return null;
     }
-    if (call) return ctx.methodReturn(recv.n, name);
+    if (call) return ctx.localType(recv.localKey ?? recv.n)?.methods.get(name) ?? ctx.methodReturn(recv.n, name);
     const m = ctx.findMember(recv.n, name);
     if (!m) return null;
     if (m.game) report('member', idx, `${recv.n}::${name}`, { cls: recv.n, owner: m.owner, pkg: ctx.index.get(m.owner).pkg, member: name });
@@ -833,15 +857,20 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
       }
     }
     // A function declaration or definition: remember its return type.
-    if (follow === '(' && !functionScope() && !parens.length && !isAuto && ty) {
+    if (follow === '(' && !functionScope() && !parens.length && ty) {
+      let methodType = valueType(ty);
+      if (isAuto && close[r.next + 1] >= 0 && T[close[r.next + 1] + 1] === '->') {
+        const trailing = parseType(T, close[r.next + 1] + 2);
+        if (trailing) methodType = valueType(resolveType(trailing.type, new Set(), enclosingMethodOwner(i)));
+      }
       const classScope = [...scopes].reverse().find((scope) => scope.kind === 'class' && scope.typeName);
       if (classScope) {
         const local = ctx.localType(classScope.classKey ?? classScope.typeName);
-        if (local && !local.ambiguous) local.methods.set(name, valueType(ty));
+        if (local && !local.ambiguous) local.methods.set(name, methodType);
       }
       else {
         const namespaces = scopes.filter((scope) => scope.kind === 'namespace').map((scope) => scope.namespaceName).filter(Boolean);
-        addGlobal(ctx.funcs, [...namespaces, name].join('::'), valueType(ty));
+        addGlobal(ctx.funcs, [...namespaces, name].join('::'), methodType);
       }
     } else {
       declare(name, type);
@@ -917,7 +946,17 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
 
   function checkContainer(i) {
     const r = parseType(T, i);
-    if (!r || !CONTAINERS.has(r.type.n)) return;
+    if (!r || !CONTAINERS.has(r.type.n)) {
+      if (CONTAINERS.has(T[i]) && T[i + 1] === '<') {
+        for (let p = i + 2; p < T.length && ![';', '{', '}'].includes(T[p]); p++) {
+          if (T[p] !== 'decltype') continue;
+          const owner = decltypeGameOwner(p);
+          if (owner && ctx.isGame(owner)) report('stride', i, `${T[i]}<decltype(${owner}::member)>`, { struct: owner });
+          break;
+        }
+      }
+      return;
+    }
     const walk = (t) => {
       const pointerWrapper = UNWRAP.has(t.n) || t.n === 'TSubclassOf';
       for (const a of t.a) {
@@ -947,10 +986,31 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
     return expression.end === end ? expression.type : null;
   }
 
+  function decltypeGameOwner(i) {
+    if (T[i] !== 'decltype' || T[i + 1] !== '(' || close[i + 1] < 0) return null;
+    const start = i + 2;
+    let p = start;
+    if (T[p] === 'SDK' && T[p + 1] === '::') p += 2;
+    if (ctx.index.has(T[p]) && T[p + 1] === '::') {
+      const field = ctx.findMember(T[p], T[p + 2]);
+      const fieldType = field ? typeFromText(field.text) : null;
+      return fieldType && ctx.isGameStruct(fieldType.n) ? fieldType.n : T[p];
+    }
+    const base = evalPrimary(start);
+    if (!base.type || !ctx.isGame(base.type.n) || !['->', '.'].includes(T[base.end])) return null;
+    const expression = evalChain(start);
+    return expression.type && ctx.isGameStruct(expression.type.n) ? expression.type.n : base.type.n;
+  }
+
   function checkSizeOf(i) {
     const t = T[i];
     if (T[i + 1] !== '(' || close[i + 1] < 0) return;
     const c = close[i + 1];
+    for (let p = i + 2; p < c; p++) {
+      if (T[p] !== 'decltype') continue;
+      const owner = decltypeGameOwner(p);
+      if (owner && ctx.isGame(owner)) { report('sizeof', i, `${t}(${owner})`, { struct: owner }); return; }
+    }
     if (t === 'offsetof') {
       const r = parseType(T, i + 2);
       if (r && ctx.isGame(r.type.n)) report('sizeof', i, `offsetof(${r.type.n}, ${T[r.next + 1] ?? ''})`, { struct: r.type.n });
@@ -985,7 +1045,7 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
     if (!hex) return;
     if (value === 0) return;
     // hard address: a cast of a large literal to a pointer or pointer-sized integer
-    if (value >= 0x10000 && (prev === '(' || prev === ')') && isPointerAddressCast(i)) {
+    if (value >= 0x10000 && (prev === '(' || prev === ')') && (isPointerAddressCast(i) || isWideIntegerCast(i))) {
       report('offset', i, `address ${num}`);
       return;
     }
@@ -999,31 +1059,72 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
 
   function isPointerAddressCast(i) {
     if (T[i - 1] !== '(' && T[i - 1] !== ')') return false;
+    // std::bit_cast<T>(value) has the same wide-target risk as an explicit cast.
+    if (T[i - 1] === '(' && T[i - 2] === '>') {
+      for (let k = i - 3; k >= 1; k--) {
+        if (T[k] !== '<' || T[k - 1] !== 'bit_cast') continue;
+        const target = parseType(T, k + 1);
+        return !!target && target.next === i - 2 && targetCanHoldAddress(target.type, null);
+      }
+    }
     // Named C++ casts: reinterpret_cast<T*>(value), static_cast<std::uintptr_t>(value), etc.
     if (T[i - 2] === '>') {
       for (let k = i - 3; k >= 1; k--) {
         if (T[k] !== '<' || !CASTS.has(T[k - 1])) continue;
         const target = parseType(T, k + 1);
         if (!target || target.next !== i - 2) return false;
-        return target.type.ind || POINTER_SIZED_INTEGERS.has(target.type.n);
+        return targetCanHoldAddress(target.type, T[k - 1]);
       }
       return false;
     }
     // C-style cast: (Type*)value or (std::uintptr_t)value.
+    if (T[i - 1] === '(' && T[i - 2] === ')') {
+      const open = close[i - 2];
+      if (open >= 0) {
+        const target = parseType(T, open + 1);
+        if (target && target.next === i - 2) return targetCanHoldAddress(target.type, null);
+      }
+    }
     if (T[i - 1] === ')') {
       const open = close[i - 1];
       if (open < 0) return false;
       const target = parseType(T, open + 1);
-      return !!target && target.next === i - 1 && (target.type.ind || POINTER_SIZED_INTEGERS.has(target.type.n));
+      return !!target && target.next === i - 1 && targetCanHoldAddress(target.type, null);
     }
     // Functional cast: Type*(value) / uintptr_t(value).
     for (let k = i - 2; k >= 0; k--) {
       if (!isIdent(T[k])) continue;
       const target = parseType(T, k);
-      if (target && target.next === i - 1) return target.type.ind || POINTER_SIZED_INTEGERS.has(target.type.n);
+      if (target && target.next === i - 1) {
+        if (isIdent(T[k - 1]) && /^[A-Z]/.test(T[k - 1]) && /^[a-z]/.test(T[k])) return false;
+        return targetCanHoldAddress(target.type, null);
+      }
       break;
     }
     return false;
+  }
+
+  function isWideIntegerCast(i) {
+    if (T[i - 1] === '(' && T[i - 2] === '>') {
+      const open = T.lastIndexOf('<', i - 3);
+      if (open > 0 && (CASTS.has(T[open - 1]) || T[open - 1] === 'bit_cast')) {
+        const target = T.slice(open + 1, i - 2).join(' ');
+        return (INTEGER_BITS.get(target) ?? 0) > 32 || POINTER_SIZED_INTEGERS.has(target.replace(/\s/g, ''));
+      }
+    }
+    if (T[i - 1] === ')' && close[i - 1] >= 0) {
+      const target = T.slice(close[i - 1] + 1, i - 1).join(' ');
+      return (INTEGER_BITS.get(target) ?? 0) > 32 || POINTER_SIZED_INTEGERS.has(target.replace(/\s/g, ''));
+    }
+    return false;
+  }
+
+  function targetCanHoldAddress(type, castKind) {
+    if (type.ind || POINTER_SIZED_INTEGERS.has(type.n) || (INTEGER_BITS.get(type.n) ?? 0) > 32) return true;
+    if ((INTEGER_BITS.get(type.n) ?? 0) > 0) return false;
+    // Unknown cast targets can be function-pointer typedefs or platform-sized aliases.
+    // The literal still has to appear inside an explicit cast expression.
+    return castKind === 'reinterpret_cast';
   }
 
   const prevIsValueEnd = (i) => {
@@ -1033,6 +1134,16 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
 
   for (let i = 0; i < T.length; i++) {
     const t = T[i];
+    if (collect && t === '->' && T[i - 1] === ')' && close[i - 1] >= 0) {
+      const open = close[i - 1];
+      const methodName = T[open - 1];
+      const owner = [...scopes].reverse().find((scope) => scope.kind === 'class' && scope.classKey);
+      const trailing = parseType(T, i + 1);
+      const local = owner && ctx.localType(owner.classKey);
+      if (local && !local.ambiguous && isIdent(methodName) && trailing) {
+        local.methods.set(methodName, valueType(resolveType(trailing.type, new Set(), owner.classKey)));
+      }
+    }
     if (t === '(') parens.push(new Map());
     else if (t === ')') { if (parens.length) { const done = parens.pop(); if (done.size || !lastParen) lastParen = done; } }
     else if (t === '{') {
@@ -1051,10 +1162,14 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
       }
       let typeName = null;
       if (kind === 'class') {
-        const typeIndex = head.findIndex((x, j) => ['class', 'struct', 'union'].includes(x) && head[j - 1] !== 'enum');
-        typeName = typeIndex >= 0 ? head[typeIndex + 1] ?? null : null;
+        const typeIndex = head.findLastIndex((x, j) => ['class', 'struct', 'union'].includes(x) && head[j - 1] !== 'enum' && head[j - 1] !== '<' && head[j - 1] !== ',');
+        const typeHeader = typeIndex >= 0 ? head.slice(typeIndex + 1) : [];
+        const colon = typeHeader.indexOf(':');
+        const typeParts = typeHeader.slice(0, colon >= 0 ? colon : typeHeader.length).filter((token) => isName(token) && !['final', 'alignas', '__declspec'].includes(token));
+        typeName = typeParts.at(-1) ?? null;
       }
-      let thisType = kind === 'class' ? typeName : null;
+      const classKey = kind === 'class' ? qualifiedLocalName(typeName) : null;
+      let thisType = kind === 'class' ? classKey ?? typeName : null;
       if (!thisType && T[prev] === ')' && lastParen) {
         const parametersOpen = close[prev];
         const methodName = parametersOpen - 1;
@@ -1078,7 +1193,6 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
         const ns = head.indexOf('namespace');
         namespaceName = head.slice(ns + 1).join('');
       }
-      const classKey = kind === 'class' ? qualifiedLocalName(typeName) : null;
       scopes.push({ kind, syms, aliases: new Map(), namespaceAliases: new Map(), typeName, thisType, namespaceName, classKey });
       lastParen = null;
     } else if (t === '}') { if (scopes.length > 1) scopes.pop(); }
@@ -1102,12 +1216,26 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
     if (t === 'namespace') parseNamespaceAlias(i);
     if (t === 'using' || t === 'typedef') parseAlias(i);
 
-    if (registerTypes && (t === 'struct' || t === 'class') && isName(T[i + 1]) && (T[i + 2] === '{' || T[i + 2] === ':' || T[i + 2] === 'final')) {
-      const name = T[i + 1];
+    if (t === 'decltype' && close[i + 1] >= 0) {
+      const owner = decltypeGameOwner(i);
+      const name = T[close[i + 1] + 1];
+      if (owner && isName(name) && [';', '{', '='].includes(T[close[i + 1] + 2])) {
+        report('byvalue', i, `decltype(${owner}::member) ${name}`, { struct: owner });
+      }
+    }
+
+    if (registerTypes && ['struct', 'class', 'union'].includes(t) && !['<', ','].includes(T[i - 1]) && isName(T[i + 1])) {
+      let end = i + 1;
+      while (end < T.length && !['{', ';'].includes(T[end])) end++;
+      if (T[end] === '{') {
+      const preBase = T.slice(i + 1, end);
+      const colon = preBase.indexOf(':');
+      const nameParts = (colon >= 0 ? preBase.slice(0, colon) : preBase).filter((token) => isName(token) && !['final', 'alignas', '__declspec'].includes(token));
+      const name = nameParts.at(-1) ?? T[i + 1];
       const qualifiedName = qualifiedLocalName(name);
       let qualified = ctx.localTypesQualified.get(qualifiedName);
       if (!qualified) {
-        qualified = { members: new Map(), methods: new Map(), definitions: 0, ambiguous: false };
+        qualified = { members: new Map(), methods: new Map(), definitions: 0, ambiguous: false, base: null };
         ctx.localTypesQualified.set(qualifiedName, qualified);
       }
       else {
@@ -1116,10 +1244,15 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
         qualified.methods.clear();
       }
       qualified.definitions++;
+      if (colon >= 0) {
+        const base = preBase.slice(colon + 1).find((token) => isName(token) && !['public', 'private', 'protected', 'virtual'].includes(token));
+        if (base) qualified.base = base;
+      }
       if (!ctx.localTypes.has(name)) ctx.localTypes.set(name, qualified);
       else if (ctx.localTypes.get(name) !== qualified) {
         const unqualified = ctx.localTypes.get(name);
-        if (!unqualified.ambiguous) ctx.localTypes.set(name, { members: new Map(), methods: new Map(), definitions: 2, ambiguous: true });
+        if (!unqualified.ambiguous) ctx.localTypes.set(name, { members: new Map(), methods: new Map(), definitions: 2, ambiguous: true, base: null });
+      }
       }
     }
     if (t === 'reinterpret_cast' && T[i + 1] === '<') {

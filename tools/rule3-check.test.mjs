@@ -15,6 +15,7 @@ const CHIMERA = [
   '{',
   'public:',
   member('float', 'CurrentHealth', 0x40),
+  member('UCrHealth*', 'Owner', 0x60),
   member('int32', 'Revision', 0x50),
   member('bool', 'bGameOnlyFlag', 0x44),
   member('struct FCrItem', 'Held', 0x48),
@@ -36,6 +37,8 @@ const ENGINE = [
   'public:',
   member('float', 'MaxWalkSpeed', 0x100),
   member('bool', 'bGameOnlyFlag', 0x104), // same name on an engine class: not a suspect
+  member('bool', 'bIsCrouched', 0x10c),
+  member('UObject*', 'Owner', 0x108),
   '};',
   '',
 ].join('\n');
@@ -652,17 +655,110 @@ test('flags compiled offsets and named offset constants, not float constants', (
   assert.deepEqual(kinds(r).sort(), ['offset', 'offset']);
 });
 
-test('a large hexadecimal cast is reported only for pointer and pointer-sized targets', () => {
+test('large hexadecimal casts to pointers and wide integers are reported while 32-bit uses pass', () => {
   const r = run({ 'a.cpp': [
     'uint32_t a = static_cast<uint32_t>(0x12345678);',
+    'int32_t small = static_cast<int32_t>(0x12345678);',
+    'FGuid guid(0x12345678, 0x23456789, 0x34567890, 0x45678901);',
     'auto* b = reinterpret_cast<void*>(0x12345678);',
     'auto c = static_cast<uintptr_t>(0x12345678);',
     'auto d = (std::intptr_t)0x12345678;',
     'auto e = UINT_PTR(0x12345678);',
     'auto* f = (void*)0x12345678;',
+    'auto* cStyle = (uint8_t*)(0x140001000);',
+    'auto g = static_cast<uint64_t>(0x140001000);',
+    'auto h = static_cast<size_t>(0x140001000);',
+    'auto j = static_cast<int64_t>(0x140001000);',
+    'auto k = static_cast<DWORD64>(0x140001000);',
+    'auto fn = reinterpret_cast<Fn>(0x140001000);',
+    'auto* q = std::bit_cast<void*>(0x140001000);',
+    'auto bits = std::bit_cast<uint64_t>(0x140001000);',
+    'auto wideBits = std::bit_cast<unsigned long long>(0x140001000);',
+    'auto wide = static_cast<unsigned long long>(0x140001000);',
   ].join('\n') });
-  assert.deepEqual(kinds(r), ['offset', 'offset', 'offset', 'offset', 'offset']);
-  assert.deepEqual(r.findings.map((x) => x.line), [2, 3, 4, 5, 6]);
+  assert.deepEqual(kinds(r), Array(15).fill('offset'));
+  assert.deepEqual(r.findings.map((x) => x.line), [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+});
+
+test('decltype compiled layouts remain reported in nested, by-value and container contexts', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '  auto n = sizeof(std::remove_reference_t<decltype(h->CurrentHealth)>);',
+    '  decltype(h->CurrentHealth) copy{};',
+    '  TArray<decltype(h->CurrentHealth)> values;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r).sort(), ['byvalue', 'sizeof', 'stride']);
+});
+
+test('receiver inference preserves game type through class methods and fallback member names', () => {
+  const r = run({ 'a.cpp': [
+    'struct Service { SDK::UCrHealth* Find(); };',
+    'struct Reader { Service service; void Read() { auto* h = service.Find(); auto* o = h->Owner; } };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
+});
+
+test('receiver inference includes plugin base fields', () => {
+  const r = run({ 'a.cpp': [
+    'struct Base { SDK::UCrHealth* target; };',
+    'struct Derived : Base { void Read() { auto* o = target->Owner; } };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('receiver inference survives constructor initializer lists', () => {
+  const r = run({ 'a.cpp': [
+    'struct Reader { SDK::UCrHealth* target; Reader(SDK::UCrHealth* h) : target(h) { auto* o = target->Owner; } };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('decorated templated classes and unions retain member receiver types', () => {
+  const r = run({ 'a.cpp': [
+    'template<class T> struct alignas(8) API Decorated { SDK::UCrHealth* value; };',
+    'union Values { SDK::UCrHealth* value; };',
+    'void f(Decorated<int> d, Values v) { auto* first = d.value; auto* second = v.value; auto* o = second->Owner; }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('receiver inference handles trailing return types and using namespace', () => {
+  const r = run({ 'a.cpp': [
+    'using namespace SDK;',
+    'struct Reader { auto Find() -> UCrHealth*; };',
+    'void f(Reader r) { auto* h = r.Find(); auto* o = h->Owner; }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member'], JSON.stringify({ findings: r.findings, unresolved: r.unresolved }));
+});
+
+test('same-named plugin classes in separate files and namespaces keep distinct identities', () => {
+  const r = run({
+    'a.cpp': 'namespace A { struct Node { SDK::UCrHealth* value; }; }\n',
+    'b.cpp': 'namespace B { struct Node { SDK::UCrHealth* value; void Read() { auto* o = value->Owner; } }; }\n',
+  });
+  assert.deepEqual(kinds(r), ['member'], JSON.stringify({ findings: r.findings, unresolved: r.unresolved }));
+});
+
+test('SDK aliases preserve global SDK identity across source files', () => {
+  const r = run({
+    'a.cpp': 'using UCrHealth = SDK::UCrHealth;\n',
+    'b.cpp': 'void f(UCrHealth* h) { auto* o = h->Owner; }\n',
+  });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('engine bitfields and plugin interface fields remain unreported', () => {
+  const r = run({ 'a.cpp': [
+    'struct Hooks { void* Images; }; struct Style { bool bPersistent; };',
+    'void f(SDK::UEngineThing* character, Hooks* hooks, Style style) {',
+    '  bool a = character->bIsCrouched;',
+    '  auto* b = hooks->Images;',
+    '  bool c = style.bPersistent;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings, []);
 });
 
 test('zero scan adjustment defaults are ignored while nonzero compiled offsets remain reported', () => {
