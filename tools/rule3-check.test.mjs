@@ -16,6 +16,9 @@ const CHIMERA = [
   'public:',
   member('float', 'CurrentHealth', 0x40),
   member('UCrHealth*', 'Owner', 0x60),
+  member('bool', 'bGameOnlyBitfield', 0x64),
+  member('void*', 'Images', 0x68),
+  member('void*', 'PayloadData', 0x70),
   member('int32', 'Revision', 0x50),
   member('bool', 'bGameOnlyFlag', 0x44),
   member('struct FCrItem', 'Held', 0x48),
@@ -76,11 +79,77 @@ function fixture(files, { allow = ALLOW } = {}) {
 function run(files, opts = {}) {
   const f = fixture(files, opts);
   try {
-    return check({ plugin: 'Fake', sdkDir: f.sdk, sources: [f.src], allowFile: f.allowFile, mode: opts.mode ?? 'report' });
+    return check({ plugin: 'Fake', sdkDir: f.sdk, sources: [f.src], allowFile: f.allowFile,
+      mode: opts.mode ?? 'report', operationStats: opts.operationStats ?? null });
   } finally { f.done(); }
 }
 
 const kinds = (r) => r.findings.map((x) => x.kind);
+
+test('qualified calls do not become method owners and ownership indexing scales linearly', () => {
+  const measurements = [];
+  for (const calls of [40, 80, 160, 320, 640]) {
+    const operationStats = {};
+    const expr = Array.from({ length: calls }, () => 'N::GetValue()').join(' + ');
+    const commaExpr = Array.from({ length: calls }, () => 'N::GetValue()').join(', ');
+    const result = run({ 'calls.cpp': [
+      `void f() { auto sum = ${expr}; N::GetValue(); }`,
+      `void g() { ${commaExpr}; }`,
+    ].join('\n') }, { operationStats });
+    assert.deepEqual(result.findings, []);
+    assert.equal(operationStats.qualifiedMethodHeaders ?? 0, 0);
+    assert.equal(operationStats.ownerAssignments ?? 0, 0);
+    assert.equal(operationStats.declarationTailChecks, calls * 2 + 1);
+    assert.ok(operationStats.ownerCandidateVisits <= operationStats.ownerSweepVisits);
+    measurements.push(operationStats.ownerCandidateVisits + operationStats.ownerSweepVisits +
+      (operationStats.qualifiedNameVisits ?? 0) + operationStats.declarationTailChecks);
+  }
+  for (let i = 1; i < measurements.length; i++)
+    assert.ok(measurements[i] <= measurements[i - 1] * 2.1,
+      `owner index work grew superlinearly: ${measurements.join(', ')}`);
+});
+
+test('qualified method declaration still supplies owner context to parameters', () => {
+  const operationStats = {};
+  const r = run({ 'qualified.cpp': [
+    'namespace Outer {',
+    '  struct Reader { struct Nested { SDK::UCrHealth* target; }; void Read(Nested*); };',
+    '  void Reader::Read(Nested* input) { auto* owner = input->target->Owner; }',
+    '}',
+  ].join('\n') }, { operationStats });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(operationStats.qualifiedMethodHeaders, 1);
+  assert.ok(operationStats.ownerAssignments > 0);
+});
+
+test('qualified function-try-block headers keep their owner context', () => {
+  const operationStats = {};
+  const r = run({ 'qualified-try.cpp': [
+    'namespace Outer {',
+    '  struct Reader { struct Nested { SDK::UCrHealth* target; }; void Read(Nested*); };',
+    '  void Reader::Read(Nested* input) try { auto* owner = input->target->Owner; } catch (...) {}',
+    '}',
+  ].join('\n') }, { operationStats });
+  assert.equal(operationStats.qualifiedMethodHeaders, 1);
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('out-of-class constructor initializer keeps owner context for game members', () => {
+  const operationStats = {};
+  const r = run({ 'constructor.cpp': [
+    'struct Reader {',
+    '  SDK::UCrHealth* target;',
+    '  Reader(SDK::UCrHealth* h);',
+    '};',
+    'Reader::Reader(SDK::UCrHealth* h) : target(h) {',
+    '  auto* o = target->Owner;',
+    '}',
+  ].join('\n') }, { operationStats });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
+  assert.equal(operationStats.qualifiedMethodHeaders, 1);
+  assert.ok(operationStats.ownerAssignments > 0);
+});
 
 test('flags a direct member read through a typed pointer', () => {
   const r = run({ 'a.cpp': 'void f(SDK::UCrHealth* h) { float x = h->CurrentHealth; }\n' });
@@ -733,6 +802,73 @@ test('receiver inference handles trailing return types and using namespace', () 
   assert.deepEqual(kinds(r), ['member'], JSON.stringify({ findings: r.findings, unresolved: r.unresolved }));
 });
 
+test('enclosing class method calls keep their receiver owner through nested scopes', () => {
+  const r = run({ 'a.cpp': [
+    'namespace Outer::Inner {',
+    'struct Reader { SDK::UCrHealth* Find(); void Read() {',
+    '  auto* h = Find(); { auto lambda = [this] { auto* h2 = Find(); return h2; }; }',
+    '  auto* o = h->Owner;',
+    '} };',
+    'SDK::UCrHealth* Reader::Find() { return nullptr; }',
+    'struct Other { std::string* Find(); void Read() { auto* local = Find(); auto* o = local->Owner; } };',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
+});
+
+test('unresolved local trailing return methods do not throw or acquire unrelated method types', () => {
+  const r = run({ 'a.cpp': [
+    'struct Reader { auto F() -> std::string; void Read() { auto* value = F(); auto* o = value->Owner; } };',
+    'struct Other { SDK::UCrHealth* F(); };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), []);
+});
+
+test('ordinary member access cannot overwrite a method trailing return type', () => {
+  const r = run({ 'a.cpp': [
+    'struct Reader { auto Find() -> SDK::UCrHealth*; void Read() { auto* h = Find(); auto* unrelated = h->CurrentHealth; auto* again = Find(); auto* o = again->Owner; } };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member', 'member']);
+  assert.deepEqual(r.findings.map((f) => f.what), ['UCrHealth::CurrentHealth', 'UCrHealth::Owner']);
+});
+
+test('TArray analysis keeps accepted live-step behavior with repeated identifiers', () => {
+  const r = run({ 'a.cpp': [
+    'void f(int i) {',
+    '  SDK::TArray<SDK::FCrItem> items; PluginMap::ElementAt(items, 0, Item_Size);',
+    '  { SDK::TArray<SDK::FCrItem> items; auto& element = items[i]; }',
+    '  SDK::TArray<SDK::FCrItem> untouched;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((f) => f.line), [2, 3, 4]);
+});
+
+test('receiver inference restores the outer type after a shadowed local variable scope', () => {
+  const r = run({ 'a.cpp': [
+    'struct Reader { SDK::UCrHealth* Find(); void Read() {',
+    '  auto* h = Find(); { std::string* h = nullptr; auto* ignored = h->size(); }',
+    '  auto* o = h->Owner;',
+    '} };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
+});
+
+test('nested aliased plugin records keep members distinct from same-named game fields', () => {
+  const r = run({ 'a.cpp': [
+    'namespace MiniMap::BuildingAcquisition {',
+    '  struct BuildingAcquiredFacts { struct Spline { std::optional<int> PayloadData; }; };',
+    '  using Facts = BuildingAcquiredFacts;',
+    '  struct Reader { void Read(const Facts::Spline& nativeSpline); };',
+    '  void Reader::Read(const Facts::Spline& nativeSpline) { if (nativeSpline.PayloadData) {} }',
+    '}',
+    'void unknown(void* value) { auto* payload = value->PayloadData; }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['suspect']);
+  assert.equal(r.findings[0].line, 7);
+});
+
 test('same-named plugin classes in separate files and namespaces keep distinct identities', () => {
   const r = run({
     'a.cpp': 'namespace A { struct Node { SDK::UCrHealth* value; }; }\n',
@@ -749,16 +885,20 @@ test('SDK aliases preserve global SDK identity across source files', () => {
   assert.deepEqual(kinds(r), ['member']);
 });
 
-test('engine bitfields and plugin interface fields remain unreported', () => {
+test('engine bitfields are excluded while relevant game-only bitfields and interface fields stay distinguishable', () => {
   const r = run({ 'a.cpp': [
     'struct Hooks { void* Images; }; struct Style { bool bPersistent; };',
-    'void f(SDK::UEngineThing* character, Hooks* hooks, Style style) {',
+    'void f(SDK::UEngineThing* character, Hooks* hooks, Style style, void* unknown) {',
     '  bool a = character->bIsCrouched;',
     '  auto* b = hooks->Images;',
     '  bool c = style.bPersistent;',
+    '  bool d = unknown->bGameOnlyBitfield;',
+    '  auto* e = unknown->Images;',
     '}',
   ].join('\n') });
-  assert.deepEqual(r.findings, []);
+  assert.deepEqual(kinds(r), ['suspect', 'suspect']);
+  assert.deepEqual(r.findings.map((f) => f.member), ['bGameOnlyBitfield', 'Images']);
+  assert.deepEqual(r.findings.map((f) => f.line), [6, 7]);
 });
 
 test('zero scan adjustment defaults are ignored while nonzero compiled offsets remain reported', () => {
